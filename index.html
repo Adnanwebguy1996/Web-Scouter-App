@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Web Scouter — CV Enhanced (DBZ HUD + Aura + Sounds)</title>
+  <style>
+    :root{--accent:#00ff99;--danger:#ff2840}
+    html,body{height:100%;margin:0;background:#000;font-family:Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Arial}
+    #app{position:relative;height:100vh;width:100vw;overflow:hidden}
+    video#camera{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+    canvas#overlay{position:absolute;inset:0;pointer-events:none}
+
+    /* HUD */
+    .hud{position:absolute;left:12px;top:12px;color:var(--accent);text-shadow:0 0 10px rgba(0,255,153,0.14);font-family:monospace;z-index:30}
+    .power{font-size:24px;font-weight:700}
+    .status{font-size:13px;opacity:0.9}
+
+    .center-readout{position:absolute;left:50%;top:12%;transform:translateX(-50%);text-align:center;pointer-events:none;z-index:30}
+    .big{font-size:56px;color:var(--accent);text-shadow:0 0 18px rgba(0,255,102,0.12);font-weight:900}
+    .sub{color:#fff8;letter-spacing:2px;margin-top:6px}
+
+    .controls{position:absolute;left:0;right:0;bottom:18px;display:flex;justify-content:center;gap:12px;z-index:40}
+    .btn{background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.08);padding:10px 14px;border-radius:10px;color:#fff;backdrop-filter: blur(6px);cursor:pointer}
+
+    .note{position:absolute;right:12px;top:12px;color:#fff6;font-size:13px;z-index:30}
+
+    /* Red scouter lens */
+    .lens{position:absolute;inset:0;pointer-events:none;mix-blend-mode:screen;z-index:20}
+    .lens::before{content:'';position:absolute;inset:0;background:linear-gradient(90deg, rgba(255,20,20,0.08), rgba(255,60,60,0.06) 40%, rgba(255,10,10,0.12));backdrop-filter: blur(2px)}
+    .lens .scanlines{position:absolute;inset:0;background-image:linear-gradient(rgba(0,0,0,0.03) 50%, rgba(255,0,0,0.02) 50%);background-size:100% 6px;opacity:0.4;mix-blend-mode:overlay;animation:scan 3s linear infinite}
+    @keyframes scan{0%{transform:translateY(-20%)}100%{transform:translateY(20%)}}
+
+    /* small flash when over 9000 */
+    .flash{position:absolute;inset:0;pointer-events:none;z-index:45;opacity:0;transition:opacity 0.18s}
+    .flash.on{opacity:0.25;background:radial-gradient(circle at 50% 30%, rgba(255,40,40,0.18), rgba(255,40,40,0.06) 35%, transparent 60%)}
+
+    /* screenshot button style */
+    .screenshot{border-radius:8px;padding:8px 10px;background:linear-gradient(180deg,#111,#222);border:1px solid #222;color:#fff}
+  </style>
+</head>
+<body>
+  <div id="app">
+    <video id="camera" playsinline autoplay muted></video>
+    <canvas id="overlay"></canvas>
+
+    <div class="lens" id="lensLayer">
+      <div class="scanlines"></div>
+    </div>
+
+    <div class="flash" id="flash"></div>
+
+    <div class="hud">
+      <div class="power">Power: <span id="powerValue">0</span></div>
+      <div class="status" id="statusText">Initializing models...</div>
+    </div>
+
+    <div class="center-readout">
+      <div class="big" id="bigPower">0</div>
+      <div class="sub" id="subText">DBZ CV Scouter Active</div>
+    </div>
+
+    <div class="controls">
+      <button class="btn" id="toggleCam">Switch Camera</button>
+      <button class="btn" id="calibrate">Calibrate</button>
+      <button class="btn" id="downloadLog">Download Log</button>
+      <button class="btn screenshot" id="screenshot">Capture</button>
+    </div>
+
+    <div class="note">Tip: best on mobile back camera. Host via HTTPS (Netlify / Vercel / GitHub Pages).</div>
+  </div>
+
+  <!-- Sounds: scanning beep + over9000 + voice lines -->
+  <audio id="beep" loop preload="auto"><source src="https://cdn.pixabay.com/download/audio/2021/08/04/audio_8a8b2f0a8b.mp3?filename=ui-beep-01-110159.mp3" type="audio/mpeg"></audio>
+  <audio id="over9000" preload="auto"><source src="https://cdn.pixabay.com/download/audio/2021/08/04/audio_9c0f1b3eb2.mp3?filename=game-notification-110015.mp3" type="audio/mpeg"></audio>
+  <audio id="voice1" preload="auto"><source src="https://cdn.pixabay.com/download/audio/2022/03/15/audio_3b1b6c9b7f.mp3?filename=dramatic-voice-112271.mp3" type="audio/mpeg"></audio>
+
+  <!-- TFJS + models: pose, segmentation, face -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@0.0.7/dist/pose-detection.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/body-segmentation@0.0.4/dist/body-segmentation.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/face-detection@0.0.5/dist/face-detection.min.js"></script>
+
+  <script>
+    // CV Scouter v2 — HUD + Aura + Sounds + Capture
+    const video = document.getElementById('camera');
+    const canvas = document.getElementById('overlay');
+    const ctx = canvas.getContext('2d');
+    const powerValue = document.getElementById('powerValue');
+    const bigPower = document.getElementById('bigPower');
+    const statusText = document.getElementById('statusText');
+    const subText = document.getElementById('subText');
+    const beep = document.getElementById('beep');
+    const over9000 = document.getElementById('over9000');
+    const voice1 = document.getElementById('voice1');
+    const flash = document.getElementById('flash');
+
+    let poseDetector=null, segmenter=null, faceDetector=null;
+    let stream=null, useFront=false;
+    let prevKeypoints=null, baseline=0, log=[];
+    let trackers = []; let nextTrackerId = 1;
+
+    async function startCamera(){
+      if(stream){stream.getTracks().forEach(t=>t.stop());}
+      try{
+        stream = await navigator.mediaDevices.getUserMedia({video:{facingMode: useFront? 'user':'environment'}, audio:false});
+        video.srcObject = stream; await video.play();
+        canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+      }catch(e){alert('Camera error: '+e.message+'
+Use HTTPS or localhost.');}
+    }
+
+    async function loadModels(){
+      statusText.textContent = 'Loading Pose model...';
+      const poseModel = poseDetection.SupportedModels.MoveNet;
+      poseDetector = await poseDetection.createDetector(poseModel, {modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING});
+
+      statusText.textContent = 'Loading Segmentation model...';
+      const segModel = bodySegmentation.SupportedModels.MediaPipeSelfieSegmentation;
+      segmenter = await bodySegmentation.createSegmenter(segModel);
+
+      statusText.textContent = 'Loading Face detector...';
+      const fdModel = faceDetection.SupportedModels.MediaPipeFaceDetector;
+      faceDetector = await faceDetection.createDetector(fdModel, {runtime:'tfjs'});
+
+      statusText.textContent = 'Models loaded — Scanning';
+      try{ beep.play(); }catch(e){}
+    }
+
+    function calcMotionMagnitude(keypoints, prev){
+      if(!prev || !keypoints) return 0; let sum=0; let count=0; const n = Math.min(keypoints.length, prev.length);
+      for(let i=0;i<n;i++){ const a=keypoints[i], b=prev[i]; if(a&&b&&a.x!=null&&b.x!=null){ const dx=a.x-b.x, dy=a.y-b.y; sum += Math.hypot(dx,dy); count++; }}
+      return count? sum/count:0;
+    }
+
+    function mapToPower(mag){ const base = Math.max(0, Math.floor((mag - baseline) * 220000 + 400)); return Math.min(20000, base); }
+
+    function drawSegmentationMask(segmentation, power){ if(!segmentation) return; const {width, height, data} = segmentation; const img = ctx.createImageData(width, height);
+      for(let i=0;i<data.length;i++){ const v = data[i] > 0.5 ? 255 : 0; const idx = i*4; if(v){ img.data[idx] = power>9000? 255:0; img.data[idx+1] = power>9000? 64:255; img.data[idx+2] = 0; img.data[idx+3] = power>9000? 180:120; } else { img.data[idx+3] = 0; }}
+      const off = document.createElement('canvas'); off.width = width; off.height = height; const offCtx = off.getContext('2d'); offCtx.putImageData(img,0,0); ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.drawImage(off, 0, 0, canvas.width, canvas.height); ctx.restore(); }
+
+    function matchTrackers(detections){ const now = Date.now(); const matched = new Set(); detections.forEach(det=>{ let best=null; let bestDist=0.12; trackers.forEach(tr=>{ const dx = tr.x - det.x; const dy = tr.y - det.y; const d = Math.hypot(dx,dy); if(d < bestDist){ best = tr; bestDist = d; }}); if(best){ best.x = det.x; best.y = det.y; best.lastSeen = now; matched.add(best.id); } else { const id = nextTrackerId++; trackers.push({id, x:det.x, y:det.y, lastSeen:now}); const profile = {name: 'User#'+id, createdAt: now, powerHistory: []}; localStorage.setItem('profile_'+id, JSON.stringify(profile)); }}); trackers = trackers.filter(t=> now - t.lastSeen < 4000); }
+
+    function drawFaceBoxes(faces){ faces.forEach(f=>{ const box = f.box; ctx.save(); ctx.strokeStyle = '#00ffcc'; ctx.lineWidth = 2; ctx.strokeRect(box.xMin, box.yMin, box.width, box.height); const cx = (box.xMin + box.xMin + box.width)/2; const cy = (box.yMin + box.yMin + box.height)/2; let name = null; let nearest = null; let ndist = 1.0; trackers.forEach(t=>{ const dx = (t.x*canvas.width - cx)/canvas.width; const dy = (t.y*canvas.height - cy)/canvas.height; const d=Math.hypot(dx,dy); if(d < ndist){ ndist = d; nearest = t; }}); if(nearest){ name = localStorage.getItem('profile_'+nearest.id)? JSON.parse(localStorage.getItem('profile_'+nearest.id)).name : 'User#'+nearest.id; } ctx.fillStyle = '#000a'; ctx.fillRect(box.xMin, box.yMin - 22, box.width*0.6, 20); ctx.fillStyle = '#00ff99'; ctx.font = '14px monospace'; ctx.fillText(name || 'Unknown', box.xMin +6, box.yMin - 8); ctx.restore(); }); }
+
+    function detectActionAndBoost(keypoints){ if(!keypoints) return 1; const kpMap = {}; keypoints.forEach(k=>kpMap[k.name]=k); const nowRw = (kpMap['right_wrist']); let speed = 0; if(prevKeypoints && nowRw){ const prevRw = prevKeypoints.find(p=>p.name==='right_wrist'); if(prevRw){ const dx = nowRw.x - prevRw.x; const dy = nowRw.y - prevRw.y; speed = Math.hypot(dx,dy); }} if(speed > 0.05) return 2.0; if(speed > 0.02) return 1.3; return 1; }
+
+    async function frameLoop(){ try{
+        const poses = await poseDetector.estimatePoses(video, {flipHorizontal:true});
+        const poseKps = (poses && poses[0])? poses[0].keypoints.map(k=>({name:k.name||k.part||'', x:k.x, y:k.y, score:k.score})) : null;
+        const seg = await segmenter.segmentPeople(video, {multiPerson:true});
+        const segmentation = (Array.isArray(seg) ? (seg.find(s=>s!=null) || null) : seg);
+        const faces = await faceDetector.estimateFaces(video, {flipHorizontal:true});
+        const centers = faces.map(f=>({x:(f.box.xMin + f.box.xMin + f.box.width)/(2*canvas.width), y:(f.box.yMin + f.box.yMin + f.box.height)/(2*canvas.height)}));
+        matchTrackers(centers);
+        const mag = calcMotionMagnitude(poseKps, prevKeypoints);
+        prevKeypoints = poseKps ? poseKps.map(k=>({name:k.name, x:k.x, y:k.y})) : null;
+        const actionBoost = detectActionAndBoost(poseKps);
+        let power = mapToPower(mag) * actionBoost;
+        if(trackers.length){ const id = trackers[0].id; const p = localStorage.getItem('profile_'+id); if(p){ const prof = JSON.parse(p); const bonus = Math.min(500, Math.floor((prof.powerHistory?.slice(-10).reduce((a,b)=>a+b,0)/ (prof.powerHistory?.length||1)||0)/20)); power += bonus; }}
+        window._magHistory = window._magHistory || []; window._magHistory.push(mag); if(window._magHistory.length>6) window._magHistory.shift();
+        power = Math.min(20000, Math.floor(power));
+        powerValue.textContent = power.toLocaleString(); bigPower.textContent = power.toLocaleString();
+        if(power>9000){ subText.textContent = "IT'S OVER 9000!!!"; flash.classList.add('on'); if(over9000.paused) try{over9000.play();}catch(e){} if(voice1.paused) try{voice1.play();}catch(e){} } else { flash.classList.remove('on'); }
+        if(power>3000 && power<=9000){ subText.textContent='High power'; } else if(power>800 && power<=3000){ subText.textContent='Active'; } else if(power<=800){ subText.textContent='Calm'; }
+        ctx.clearRect(0,0,canvas.width, canvas.height);
+        if(segmentation){ drawSegmentationMask(segmentation, power); }
+        if(poseKps){ ctx.fillStyle='#00ffbb'; poseKps.forEach(k=>{ if(k.x && k.y) ctx.fillRect(k.x*canvas.width-3,k.y*canvas.height-3,6,6); }); }
+        drawFaceBoxes(faces);
+        log.push({t:Date.now(),power}); if(log.length>1200) log.shift();
+        trackers.forEach(t=>{ const key='profile_'+t.id; const p = JSON.parse(localStorage.getItem(key)||'null'); if(p){ p.powerHistory = p.powerHistory||[]; p.powerHistory.push(power); if(p.powerHistory.length>200) p.powerHistory.shift(); localStorage.setItem(key, JSON.stringify(p)); }});
+      }catch(err){ console.error('frame error', err); }
+      requestAnimationFrame(frameLoop);
+    }
+
+    document.getElementById('toggleCam').addEventListener('click', async ()=>{ useFront = !useFront; await startCamera(); });
+    document.getElementById('calibrate').addEventListener('click', ()=>{ baseline = (window._magHistory && window._magHistory.length) ? window._magHistory.reduce((a,b)=>a+b,0)/window._magHistory.length : 0; statusText.textContent='Calibrated'; setTimeout(()=>statusText.textContent='Scanning',1200); });
+    document.getElementById('downloadLog').addEventListener('click', ()=>{ const blob=new Blob([JSON.stringify(log,null,2)],{type:'application/json'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download='powerlog.json'; a.click(); URL.revokeObjectURL(url); });
+
+    // Capture screenshot: draw video frame + overlay canvas to a separate canvas and download
+    document.getElementById('screenshot').addEventListener('click', ()=>{
+      try{
+        const out = document.createElement('canvas'); out.width = canvas.width; out.height = canvas.height; const octx = out.getContext('2d');
+        // draw current video frame
+        octx.drawImage(video, 0, 0, out.width, out.height);
+        // draw overlay (segmentation + HUD numbers): reuse the overlay canvas
+        octx.drawImage(canvas, 0, 0, out.width, out.height);
+        // add text stamp
+        octx.fillStyle = 'rgba(0,0,0,0.5)'; octx.fillRect(10,out.height-58,220,46);
+        octx.fillStyle = '#00ff99'; octx.font = '22px monospace'; octx.fillText('Power: '+document.getElementById('powerValue').textContent, 18, out.height-28);
+        // download
+        const data = out.toDataURL('image/png'); const a = document.createElement('a'); a.href = data; a.download = 'scouter-scan.png'; a.click();
+      }catch(e){ alert('Capture failed: '+e.message); }
+    });
+
+    async function init(){ await startCamera(); await loadModels(); requestAnimationFrame(frameLoop); }
+    init();
+  </script>
+</body>
+</html>
